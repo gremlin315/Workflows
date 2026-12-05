@@ -14,7 +14,7 @@ Beispiel für ein pytest-Projekt mit installierten Abhängigkeiten:
 
 Standardmäßig sucht der Workflow nach jeder Gruppe von bis zu acht Kandidaten erneut. Bereits belegte Modulpfade sowie deren Eltern und Kinder sind gesperrt. Offene Reviews aus dem Ledger werden vor der ersten Suchrunde am vorhandenen Branch und SHA erneut getestet und begutachtet. Ein in dieser Session neu zurückgestellter Review bleibt für die nächste Session offen. Ein frischer Lauf berücksichtigt auch ältere, noch nicht integrierte Kandidaten-Commits.
 
-`maxCandidates` begrenzt eine Gruppe, `maxDiscoveryRounds` die Suchrunden (Standard 20), `maxMinutes` die angestrebte Sitzungsdauer (Standard 240). Die Uhr wird mit den Antworten des Git-Helfers aktualisiert. Laufende Aufrufe können das Zeitlimit überschreiten. Die Rückgabe unterscheidet leere Suche (`no_candidates`), ausschließlich überlappende Vorschläge (`no_progress`), Rundengrenze (`paused_round_limit`), Zeit- und Budgetpause. Ein neuer Aufruf nutzt denselben lokalen Git-Ledger. Die Ergebnisse sind Kandidaten-Branches.
+`maxCandidates` begrenzt eine Gruppe, `maxDiscoveryRounds` die Suchrunden (Standard 20), `maxMinutes` die angestrebte Sitzungsdauer (Standard 1440 Minuten bzw. 24 Stunden). Die Uhr wird mit den Antworten des Git-Helfers aktualisiert. Laufende Aufrufe können das Zeitlimit überschreiten. Die Rückgabe unterscheidet leere Suche (`no_candidates`), ausschließlich überlappende Vorschläge (`no_progress`), Rundengrenze (`paused_round_limit`), Zeit- und Budgetpause. Ein neuer Aufruf nutzt denselben lokalen Git-Ledger. Die Ergebnisse sind Kandidaten-Branches.
 
 ## Verhalten
 

@@ -38,7 +38,7 @@ try {
   if (![cfg.targetDir, cfg.verifyCmd].every(s => typeof s === "string" && s.trim())) throw Error("targetDir and verifyCmd required");
   const cap = integer("maxCandidates", 8, 1, 20);
   const rounds = integer("maxDiscoveryRounds", 20, 1, 200);
-  const minutes = integer("maxMinutes", 240, 1, 10080);
+  const minutes = integer("maxMinutes", 1440, 1, 10080);
   let deadline = null, clock = null;
   const fixes = integer("maxFixRounds", 2, 0, 3);
   const reviews = integer("maxReviewRounds", 1, 0, 2);

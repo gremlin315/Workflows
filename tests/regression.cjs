@@ -70,7 +70,7 @@ async function scenario(mode) {
             git("log","--all","--format=%s").includes("implement(calc)")) remaining = 0;
         if (mode === "time limit") {
           const receipt = JSON.parse(stdout);
-          receipt.clock = label === "record" ? 20000 : 1000;
+          receipt.clock = label === "record" ? 1000 + 24 * 60 * 60 : label === "discover" ? 1000 : 1000 + 24 * 60 * 60 - 1;
           return {stdout:JSON.stringify(receipt)};
         }
         return {stdout};
