@@ -12,6 +12,7 @@ import xml.etree.ElementTree as ET
 import subprocess as sp
 import sys
 import tempfile
+import time
 
 
 def git(*args, cwd=None, data=None, env=None):
@@ -86,8 +87,19 @@ def control(r):
         target = (root / r["target"]).resolve(strict=True).relative_to(root).as_posix()
         legacy = load(root / ".refactor" / "ledger.json")
         done = [e["id"] for e in legacy if e.get("status") in ("green", "skipped")]
-        done += [e["id"] for e in load(ledger) if e["base"] == base and e["status"] in ("green", "skipped", "needs_review")]
-        return dict(base=base, target=target, done=done)
+        entries = [e for e in load(ledger) if inside(e["path"], target) or inside(target, e["path"])]
+        occupied = []
+        for e in entries:
+            if e["base"] == base:
+                occupied.append(e)
+            elif e["head"] != e["base"] and sp.run(
+                    ["git", "merge-base", "--is-ancestor", e["head"], base]).returncode != 0:
+                occupied.append(e)
+        return dict(base=base, target=target, done=done + [e["id"] for e in occupied],
+                    paths=[e["path"] for e in occupied],
+                    openItems=[e["id"] for e in occupied if e["status"] not in ("green", "skipped")],
+                    reviews=[e for e in occupied if inside(e["path"], target)
+                             and e["status"] == "needs_review"])
     if op == "queue":
         atomic(store / "queue.json", json.dumps(dict(base=r["base"], candidates=r["queue"]), indent=2) + "\n")
         return dict(saved=True)
@@ -123,7 +135,8 @@ def control(r):
             rows = load(ledger)
             key = (base, ident)
             old = next((e for e in rows if (e["base"], e["id"]) == key), None)
-            require(not old or old == entry or old["status"] not in ("green", "skipped", "needs_review"), "candidate already completed")
+            resuming = old and old["status"] == "needs_review" and old == r.get("previous")
+            require(not old or old == entry or resuming or old["status"] not in ("green", "skipped", "needs_review"), "candidate already completed")
             rows = [e for e in rows if (e["base"], e["id"]) != key] + [entry]
             atomic(ledger, json.dumps(rows, indent=2) + "\n")
             atomic(store / "report.md", "# Refactor report\n\n" + "".join(
@@ -200,7 +213,7 @@ def control(r):
 
 if __name__ == "__main__":
     try:
-        result = dict(ok=True, data=control(json.load(sys.stdin)))
+        result = dict(ok=True, data=control(json.load(sys.stdin)), clock=time.time())
     except Exception as exc:
         result = dict(ok=False, error=str(exc))
     print(json.dumps(result))

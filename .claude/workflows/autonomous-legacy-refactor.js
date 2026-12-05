@@ -37,6 +37,9 @@ function stop(code, reason) {
 try {
   if (![cfg.targetDir, cfg.verifyCmd].every(s => typeof s === "string" && s.trim())) throw Error("targetDir and verifyCmd required");
   const cap = integer("maxCandidates", 8, 1, 20);
+  const rounds = integer("maxDiscoveryRounds", 20, 1, 200);
+  const minutes = integer("maxMinutes", 240, 1, 10080);
+  let deadline = null, clock = null;
   const fixes = integer("maxFixRounds", 2, 0, 3);
   const reviews = integer("maxReviewRounds", 1, 0, 2);
   const limit = integer("maxDepBreakLines", 40, 0, 1000000);
@@ -47,6 +50,7 @@ try {
   if (typeof glob !== "string" || !glob.trim()) throw Error("Invalid frozenGlob");
   async function ask(label, task, schema, role = "think", retry = true, bookkeeping = false) {
     for (let i = 0; i < (retry ? attempts : 1); i++) {
+      if (!bookkeeping && deadline !== null && clock >= deadline) stop("paused_time", label);
       if (!bookkeeping && !room()) stop("paused_budget", label);
       const useMech = role === "mech" || (i > 0 && i === attempts - 1 && (cfg.thinkEffort ?? "max") === "max");
       const opts = {label: label + (i ? " retry " + i : ""), schema,
@@ -70,34 +74,57 @@ try {
     const receipt = await ask(payload.op, "At the original repository root execute exactly the command below. Return its single stdout JSON line verbatim as the string stdout. Never infer, repair, or regenerate a result.\n" + cmd,
       obj({stdout:S}), "mech", ["discover","queue","apply","verify","record"].includes(payload.op), bookkeeping);
     const result = JSON.parse(receipt.stdout);
+    if (Number.isFinite(result.clock)) {
+      clock = result.clock;
+      if (deadline === null) deadline = clock + minutes * 60;
+    }
     if (result.ok !== true) throw Error(result.error || "helper failed");
     return result.data;
   }
   phase("Discovery");
   const scan = await ctl({op:"discover",target:cfg.targetDir});
   if (!sha(scan.base) || !Array.isArray(scan.done)) throw Error("Invalid discovery receipt");
-  const candidate = obj({id:S,path:S,reason:S});
-  const found = await ask("Scan candidates", "Read only. Inspect commit " + scan.base + " under " + JSON.stringify(scan.target) +
-    " for high churn, size and coupling. Select at most " + cap + " independent bounded modules (repo-relative file or directory). Use short lowercase slug IDs. Exclude " + JSON.stringify(scan.done), obj({candidates:list(candidate)}));
-  const queue = found.candidates;
-  if (!Array.isArray(queue) || queue.length > cap) throw Error("Invalid queue");
   const ids = new Set(scan.done);
-  const seen = [];
-  for (const c of queue) {
-    if (!/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(c.id) || c.id.length > 64 || ids.has(c.id) || !pathOK(c.path) ||
-        !within(c.path, scan.target) || seen.some(p => within(p,c.path) || within(c.path,p))) throw Error("Invalid or overlapping candidate");
-    ids.add(c.id);
-    seen.push(c.path);
+  const seen = scan.paths.slice();
+  const openItems = new Set(scan.openItems);
+  let stopReason = "round_limit";
+  async function* candidates() {
+    if (reviews > 0) {
+      for (const previous of scan.reviews) yield {candidate:previous, previous};
+    }
+    const candidate = obj({id:S,path:S,reason:S});
+    for (let round = 1; round <= rounds; round++) {
+      phase("Discovery");
+      const found = await ask("Scan candidates", "Read only. Inspect commit " + scan.base + " under " + JSON.stringify(scan.target) +
+        ". Rank bounded refactors by repeated change, coupling, and concrete benefit to callers. Respect project glossary and ADRs. Select up to " +
+        cap + " independent candidates. Exclude overlapping paths " + JSON.stringify(seen) + ". Exclude " + JSON.stringify([...ids]), obj({candidates:list(candidate)}));
+      if (!Array.isArray(found.candidates) || found.candidates.length > cap) throw Error("Invalid queue");
+      const queue = [];
+      for (const c of found.candidates) {
+        if (!/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(c.id) || c.id.length > 64 || !pathOK(c.path) || !within(c.path,scan.target)) throw Error("Invalid candidate");
+        if (ids.has(c.id) || seen.some(p => within(p,c.path) || within(c.path,p))) continue;
+        ids.add(c.id);
+        seen.push(c.path);
+        queue.push(c);
+      }
+      await ctl({op:"queue",base:scan.base,queue});
+      if (!queue.length) {
+        stopReason = found.candidates.length ? "no_progress" : "no_candidates";
+        return;
+      }
+      for (const c of queue) yield {candidate:c, previous:null};
+    }
   }
-  await ctl({op:"queue", base:scan.base, queue});
-  for (const c of queue) {
+  for await (const {candidate:c, previous} of candidates()) {
     if (!room()) stop("paused_budget", c.id);
-    phase("Scratch & Freeze");
-    const ctx = {id:c.id,path:c.path,base:scan.base,target:scan.target,glob};
-    const started = await ctl({...ctx,op:"start"});
-    const state = {...ctx,branch:started.branch,head:scan.base};
-    let freeze = null, files = [], allowed = [], strategy = "", spec = "", notes = "";
-    let fixRoundsUsed = 0, reviewRoundsUsed = 0, verifiedHead = null, reviewedHead = null, blockers = null;
+    phase(previous ? "Review & Report" : "Scratch & Freeze");
+    const ctx = {id:c.id,path:c.path,base:previous?.base ?? scan.base,target:scan.target,glob:previous?.glob ?? glob};
+    const branch = previous ? previous.branch : (await ctl({...ctx,op:"start"})).branch;
+    const state = {...ctx,branch,head:previous?.head ?? scan.base};
+    let {freeze=null, files=[], allowed=[], strategy="", spec="", notes="", fixRoundsUsed=0,
+         reviewRoundsUsed=0} = previous ?? {};
+    const initialReviews = reviewRoundsUsed;
+    let verifiedHead = null, reviewedHead = null, blockers = null;
     const call = (op, more = {}) => ctl({...state,op,...more});
     const context = () => "Read git objects at " + state.head + " (git show / git diff). Candidate " + JSON.stringify(c.path) +
       ". Do not edit the repository, switch branches, stage or commit. " + JSON.stringify({strategy,notes,spec,allowed});
@@ -126,46 +153,53 @@ try {
     }
     let status = "blocked_at_scratch", reason = "", halted = null;
     try {
-      const scratch = await ask("Scratch " + c.id, context() + "\nDissect a disposable copy to identify observable behavior, side effects and 1-2 test seams. Return findings and choose direct_freeze, dep_break, sprout_wrap, or skip. Explain a skip.", obj({strategy:S,notes:S,pinchPoints:list(S)}));
-      strategy = scratch.strategy;
-      notes = scratch.notes + "\n" + JSON.stringify(scratch.pinchPoints);
-      if (!["direct_freeze","dep_break","sprout_wrap","skip"].includes(strategy)) throw Error("Unknown strategy");
-      if (strategy === "skip") stop("skipped", scratch.notes);
-      if (!scratch.pinchPoints?.length) throw Error("No characterization seam identified");
-      if (strategy === "dep_break") {
-        status = "blocked_at_dep_break";
-        await patch("dep","Propose only a zero-logic dependency seam within the candidate, at most " + limit + " changed lines.");
-        const depIssues = await review("Review dependency break","Compare " + state.base + ".." + state.head + " for observable behavior changes.");
-        if (depIssues.length) throw Error(JSON.stringify(depIssues));
-        const first = await gate();
-        if (!first.passed) throw Error(first.diagnostics);
+      if (previous) {
+        verifiedHead = previous.verifiedHead;
+        status = "needs_review";
+        const fresh = await gate();
+        if (!fresh.passed) { status = "blocked_at_verify"; throw Error(fresh.diagnostics); }
+      } else {
+        const scratch = await ask("Scratch " + c.id, context() + "\nDissect a disposable copy to identify observable behavior, side effects and 1-2 test seams. Return findings and choose direct_freeze, dep_break, sprout_wrap, or skip. Explain a skip.", obj({strategy:S,notes:S,pinchPoints:list(S)}));
+        strategy = scratch.strategy;
+        notes = scratch.notes + "\n" + JSON.stringify(scratch.pinchPoints);
+        if (!["direct_freeze","dep_break","sprout_wrap","skip"].includes(strategy)) throw Error("Unknown strategy");
+        if (strategy === "skip") stop("skipped", scratch.notes);
+        if (!scratch.pinchPoints?.length) throw Error("No characterization seam identified");
+        if (strategy === "dep_break") {
+          status = "blocked_at_dep_break";
+          await patch("dep","Propose only a zero-logic dependency seam within the candidate, at most " + limit + " changed lines.");
+          const depIssues = await review("Review dependency break","Compare " + state.base + ".." + state.head + " for observable behavior changes.");
+          if (depIssues.length) throw Error(JSON.stringify(depIssues));
+          const first = await gate();
+          if (!first.passed) throw Error(first.diagnostics);
+        }
+        status = "blocked_at_freeze";
+        files = await patch("freeze","Add only new characterization tests matching " + glob + ". Capture observed behavior at the selected seams through their public interfaces, including legacy quirks. Work one observable example at a time; use independently observed expectations and avoid internal mocks. Ensure the project runner executes them.");
+        freeze = state.head;
+        for (let i = 0; i < 2; i++) {
+          const r = await gate();
+          if (!r.passed) throw Error(r.diagnostics);
+        }
+        phase("Refactor & Verify");
+        status = "blocked_at_spec";
+        const design = await ask("Spec " + c.id,context() + "\nSupply exact allowed production file paths, a concrete refactor goal, approved seams and binary exit criteria. For sprout_wrap isolate logic in a pure helper with minimal call-site changes.",obj({allowed:list(S),spec:S}));
+        allowed = design.allowed;
+        spec = design.spec;
+        if (!allowed?.length || !allowed.every(p => pathOK(p) && within(p,c.path)) || !spec.trim()) throw Error("Invalid spec");
+        status = "blocked_at_implement";
+        await patch("implement","Implement the spec in bounded TDD slices. Preserve frozen behavior.");
+        status = "blocked_at_verify";
+        let v = await gate();
+        while (!v.passed && fixRoundsUsed < fixes) {
+          fixRoundsUsed++;
+          await patch("fix","Fix only this gate failure: " + v.diagnostics);
+          v = await gate();
+        }
+        if (!v.passed) throw Error(v.diagnostics);
       }
-      status = "blocked_at_freeze";
-      files = await patch("freeze","Add only new characterization tests matching " + glob + ". Capture observed behavior at the selected seams including legacy quirks. Ensure the project runner executes them.");
-      freeze = state.head;
-      for (let i = 0; i < 2; i++) {
-        const r = await gate();
-        if (!r.passed) throw Error(r.diagnostics);
-      }
-      phase("Refactor & Verify");
-      status = "blocked_at_spec";
-      const design = await ask("Spec " + c.id,context() + "\nSupply exact allowed production file paths, a concrete refactor goal, approved seams and binary exit criteria. For sprout_wrap isolate logic in a pure helper with minimal call-site changes.",obj({allowed:list(S),spec:S}));
-      allowed = design.allowed;
-      spec = design.spec;
-      if (!allowed?.length || !allowed.every(p => pathOK(p) && within(p,c.path)) || !spec.trim()) throw Error("Invalid spec");
-      status = "blocked_at_implement";
-      await patch("implement","Implement the spec in bounded TDD slices. Preserve frozen behavior.");
-      status = "blocked_at_verify";
-      let v = await gate();
-      while (!v.passed && fixRoundsUsed < fixes) {
-        fixRoundsUsed++;
-        await patch("fix","Fix only this gate failure: " + v.diagnostics);
-        v = await gate();
-      }
-      if (!v.passed) throw Error(v.diagnostics);
       phase("Review & Report");
       status = "needs_review";
-      while (reviewRoundsUsed < reviews) {
+      while (reviewRoundsUsed - initialReviews < reviews) {
         reviewRoundsUsed++;
         blockers = await review("Review " + c.id,"Review the full diff from " + state.base + " to " + state.head +
           " including pre-freeze changes. Check contract, scope, errors, races and logic against the spec. Ignore style.");
@@ -180,16 +214,18 @@ try {
     } catch (e) {
       reason = String(e.message || e);
       if (e.code === "skipped") status = "skipped";
-      if (e.code === "paused_budget") halted = e.code;
+      if (["paused_budget","paused_time"].includes(e.code)) halted = e.code;
     }
     pending = {...state,strategy,status,reason,freeze,files,spec,notes,allowed,verifiedHead,reviewedHead,blockers,fixRoundsUsed,reviewRoundsUsed};
-    const saved = await ctl({...state,op:"record",entry:pending}, true);
+    const saved = await ctl({...state,op:"record",entry:pending,previous}, true);
     if (saved.recorded !== true || saved.head !== state.head) throw Error("Ledger write unconfirmed");
+    if (["green","skipped"].includes(status)) openItems.delete(c.id);
+    else openItems.add(c.id);
     summary.push(pending);
     pending = null;
     if (halted) stop(halted,c.id);
   }
-  return {status:summary.some(e => !["green","skipped"].includes(e.status)) ? "finished_with_open_items" : "done",processed:summary.length,summary};
+  return {status:stopReason === "round_limit" ? "paused_round_limit" : openItems.size ? "finished_with_open_items" : "done",reason:stopReason,openItems:[...openItems],processed:summary.length,summary};
 } catch (e) {
-  return {status:e.code === "paused_budget" ? e.code : "stopped",reason:String(e.message || e),processed:summary.length,summary,pending};
+  return {status:["paused_time","paused_budget"].includes(e.code) ? e.code : "stopped",reason:String(e.message || e),processed:summary.length,summary,pending};
 }

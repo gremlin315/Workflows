@@ -44,6 +44,7 @@ async function scenario(mode) {
       "else:",
       "    Path(os.environ['REFACTOR_EXECUTED_FILE']).write_text(json.dumps(executed))"
     ].join("\n"));
+    if (mode === "multi") fs.writeFileSync(path.join(repo,"src/extra.py"),"pass\n");
     git("add",".");
     git("commit","-qm","fixture");
     const base = git("rev-parse","HEAD");
@@ -55,7 +56,8 @@ async function scenario(mode) {
     const cmd = mode === "verify timeout" ? trigger + ' && exec sleep 10; ' + normalCmd :
       mode === "late dirty" ? trigger + ' && touch untracked; ' + normalCmd :
       mode === "junit" ? "USE_JUNIT=1 " + normalCmd : normalCmd;
-    const execute = () => run({verifyTimeoutSeconds:mode === "verify timeout" ? 1 : 900,targetDir:"src",verifyCmd:cmd,maxDepBreakLines:mode === "dep limit" ? 1 : 40,baseBackoffMs:0,maxReviewRounds:mode === "re-review" ? 2 : mode === "no review" ? 0 : 1},async (task,{label}) => {
+    let secondRun = false, scans = 0;
+    const execute = () => run({maxDiscoveryRounds:mode === "round limit" ? 1 : 20,verifyTimeoutSeconds:mode === "verify timeout" ? 1 : 900,targetDir:"src",verifyCmd:cmd,maxDepBreakLines:mode === "dep limit" ? 1 : 40,baseBackoffMs:0,maxReviewRounds:mode === "re-review" ? 2 : mode === "no review" ? 0 : 1},async (task,{label}) => {
       if (task.startsWith("At the original")) {
         if (mode === "record fails" && label.startsWith("record")) {
           records++;
@@ -66,8 +68,20 @@ async function scenario(mode) {
         if (label === "apply" && mode === "lost patch receipt" && task.includes('"kind":"implement"')) throw Error("504");
         if (mode === "budget" && label === "verify" && task.includes('"kind"') === false && task.includes('"files":["test.frozen.py"]') &&
             git("log","--all","--format=%s").includes("implement(calc)")) remaining = 0;
+        if (mode === "time limit") {
+          const receipt = JSON.parse(stdout);
+          receipt.clock = label === "record" ? 20000 : 1000;
+          return {stdout:JSON.stringify(receipt)};
+        }
         return {stdout};
       }
+      if (label === "Scan candidates") {
+        scans++;
+        if (mode === "multi" && scans === 1) return {candidates:[{id:"calc",path:"src/calc.py",reason:"first"}]};
+        if (mode === "multi" && scans === 2) return {candidates:[{id:"extra",path:"src/extra.py",reason:"second"}]};
+        if (mode === "multi" && scans === 3) return {candidates:[{id:"alias",path:"src",reason:"overlap"}]};
+      }
+      if (label === "Scratch extra") return {strategy:"skip",notes:"no change needed",pinchPoints:[]};
       if (label === "Scan candidates" && task.endsWith('Exclude ["calc"]')) return {candidates:[]};
       if (label === "Scan candidates") return {candidates:[{id:"calc",path:mode === "sprout" ? "src/calc.py" : "src",reason:"bounded"}]};
       if (label === "Scratch calc") return {strategy:["dep limit","dep success"].includes(mode) ? "dep_break" : mode === "sprout" ? "sprout_wrap" : mode === "skip" ? "skip" : "direct_freeze",notes:"pure",pinchPoints:["double"]};
@@ -91,7 +105,7 @@ async function scenario(mode) {
       if (label.startsWith("Review calc")) {
         reviews++;
         if (mode === "dep success") assert.ok(task.includes("full diff from " + base));
-        if (mode === "review timeout") return null;
+        if (mode === "review timeout" && !secondRun) return null;
         return {head:task.match(/objects at ([0-9a-f]+)/)[1],blockers:reviews === 1 && ["last fix","re-review","broken resolve"].includes(mode) ? [{file:"src/calc.py",issue:"fixture",evidence:"fixture"}] : []};
       }
       throw Error("unexpected " + label);
@@ -108,6 +122,16 @@ async function scenario(mode) {
       console.log("PASS",mode);
       return;
     }
+    if (mode === "multi") {
+      assert.deepEqual(result.summary.map(e=>[e.id,e.status]),[["calc","green"],["extra","skipped"]]);
+      assert.equal(result.reason,"no_progress");
+      assert.equal(scans,3);
+      assert.equal(git("branch","--list","refactor/*").split("\n").length,2);
+      console.log("PASS",mode);
+      return;
+    }
+    if (mode === "time limit") assert.equal(result.status,"paused_time");
+    if (mode === "round limit") assert.equal(result.status,"paused_round_limit");
     const expected = {"skip":"skipped","late dirty":"blocked_at_verify","broken resolve":"blocked_after_review","exhaust fixes":"blocked_at_verify","review timeout":"needs_review","last fix":"needs_review","no review":"needs_review",
       "missing evidence":"blocked_at_freeze","dirty checkout":"blocked_at_freeze","dep limit":"blocked_at_dep_break","budget":"needs_review"}[mode] || "green";
     assert.equal(result.processed,1,JSON.stringify(result));
@@ -126,9 +150,13 @@ async function scenario(mode) {
     if (mode === "review timeout") {
       assert.equal(reviews,3);
       const branches = git("show-ref","--heads");
+      secondRun = true;
       const resumed = await execute();
       assert.equal(resumed.status,"done");
-      assert.equal(resumed.processed,0);
+      assert.equal(resumed.processed,1);
+      assert.equal(resumed.summary[0].status,"green");
+      assert.equal(resumed.summary[0].reviewedHead,entry.head);
+      result.summary = resumed.summary;
       assert.equal(git("show-ref","--heads"),branches);
     }
     if (["fix recovery","verify timeout"].includes(mode)) assert.equal(entry.fixRoundsUsed,1);
@@ -167,5 +195,5 @@ async function scenario(mode) {
     assert.equal(calls,expectedCalls);
   }
   console.log("PASS configuration and discovery failure cases");
-  for (const mode of ["record fails","success","review timeout","no review","last fix","re-review","ledger timeout","lost patch receipt","missing evidence","budget","dep limit","dirty checkout","fix recovery","verify timeout","exhaust fixes","broken resolve","dep success","sprout","skip","late dirty","junit"]) await scenario(mode);
+  for (const mode of ["multi","round limit","time limit","record fails","success","review timeout","no review","last fix","re-review","ledger timeout","lost patch receipt","missing evidence","budget","dep limit","dirty checkout","fix recovery","verify timeout","exhaust fixes","broken resolve","dep success","sprout","skip","late dirty","junit"]) await scenario(mode);
 })().catch(e=>{console.error(e);process.exitCode=1;});
